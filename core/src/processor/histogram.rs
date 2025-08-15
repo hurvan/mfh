@@ -11,21 +11,31 @@ use bytemuck;
 
 use schemas::{da00 as fb_da00, ev44 as fb_ev44};
 
+/// A struct to manage histogram accumulations.
+/// This struct is responsible for binning and counting events based on their time-of-flight (ToF) values.
 struct Accumulators {
-    counts: Vec<u64>,
-    rows: usize,
-    cols: usize,
-    n_bins: usize,
-    tof_min_ns: f64,
-    tof_max_ns: f64,
+    counts: Vec<u64>, // Stores the counts for each bin.
+    rows: usize,      // Number of rows in the 2D histogram (0 for 0D histograms).
+    cols: usize,      // Number of columns in the 2D histogram (0 for 0D histograms).
+    n_bins: usize,    // Number of bins for the ToF axis.
+    tof_min_ns: f64,  // Minimum ToF value (in nanoseconds).
+    tof_max_ns: f64,  // Maximum ToF value (in nanoseconds).
 }
 
 impl Accumulators {
+    /// Creates a new `Accumulators` instance.
+    ///
+    /// # Arguments
+    /// * `rows` - Number of rows for 2D histograms (0 for 0D histograms).
+    /// * `cols` - Number of columns for 2D histograms (0 for 0D histograms).
+    /// * `n_bins` - Number of bins for the ToF axis.
+    /// * `tof_min_ns` - Minimum ToF value (in nanoseconds).
+    /// * `tof_max_ns` - Maximum ToF value (in nanoseconds).
     fn new(rows: usize, cols: usize, n_bins: usize, tof_min_ns: f64, tof_max_ns: f64) -> Self {
         let len = if rows == 0 && cols == 0 {
-            n_bins
+            n_bins // For 0D histograms, the length is just the number of bins.
         } else {
-            rows * cols * n_bins
+            rows * cols * n_bins // For 2D histograms, the length is rows * cols * bins.
         };
         Self {
             counts: vec![0; len],
@@ -37,30 +47,35 @@ impl Accumulators {
         }
     }
 
+    /// Calculates the bin index for a given ToF value.
+    /// Returns `None` if the ToF value is outside the valid range.
     #[inline]
     fn bin_index(&self, tof_ns: f64) -> Option<usize> {
         if tof_ns < self.tof_min_ns || tof_ns >= self.tof_max_ns {
-            return None;
+            return None; // ToF is out of range.
         }
         let frac = (tof_ns - self.tof_min_ns) / (self.tof_max_ns - self.tof_min_ns);
         let idx = (frac * self.n_bins as f64).floor() as isize;
         if idx < 0 || idx as usize >= self.n_bins {
-            None
+            None // Index is invalid.
         } else {
-            Some(idx as usize)
+            Some(idx as usize) // Valid index.
         }
     }
 
+    /// Calculates the offset for a 0D histogram bin.
     #[inline]
     fn off_0d(&self, b: usize) -> usize {
         b
     }
 
+    /// Calculates the offset for a 2D histogram bin.
     #[inline]
     fn off_2d(&self, y: usize, x: usize, b: usize) -> usize {
         b * (self.rows * self.cols) + (y * self.cols + x)
     }
 
+    /// Increments the count for a 0D histogram bin based on the ToF value.
     fn touch_0d(&mut self, tof_ns: f64) {
         if let Some(b) = self.bin_index(tof_ns) {
             let ix = self.off_0d(b);
@@ -68,6 +83,7 @@ impl Accumulators {
         }
     }
 
+    /// Increments the count for a 2D histogram bin based on the ToF value and pixel coordinates.
     fn touch_2d(&mut self, y: usize, x: usize, tof_ns: f64) {
         if let Some(b) = self.bin_index(tof_ns) {
             if y < self.rows && x < self.cols {
@@ -77,6 +93,7 @@ impl Accumulators {
         }
     }
 
+    /// Generates the edges of the ToF bins as a vector of `f64` values.
     fn edges(&self) -> Vec<f64> {
         let mut v = Vec::with_capacity(self.n_bins + 1);
         let step = (self.tof_max_ns - self.tof_min_ns) / self.n_bins as f64;
@@ -86,6 +103,7 @@ impl Accumulators {
         v
     }
 
+    /// Generates the edges of the ToF bins as a vector of `i64` values.
     fn edges_i64(&self) -> Vec<i64> {
         let n = self.n_bins as i64;
         let low = self.tof_min_ns as i64;
@@ -93,6 +111,7 @@ impl Accumulators {
         (0..=n).map(|i| low + (i * (high - low)) / n).collect()
     }
 
+    /// Clears all counts in the histogram.
     fn clear(&mut self) {
         for c in &mut self.counts {
             *c = 0;
@@ -109,6 +128,10 @@ pub struct HistogramProcessor {
 }
 
 impl HistogramProcessor {
+    /// Creates a new `HistogramProcessor` instance.
+    ///
+    /// # Arguments
+    /// * `cfg` - The initial runtime configuration.
     pub fn new(cfg: RuntimeConfig) -> Self {
         let acc = Accumulators::new(
             cfg.shape_rows,
@@ -126,6 +149,8 @@ impl HistogramProcessor {
         }
     }
 
+    /// Applies a configuration patch to the processor.
+    /// This function updates the runtime configuration and resets the accumulators.
     fn apply_patch(&self, patch: RuntimeConfigPatch) {
         let mut cfg = self.cfg.write();
         cfg.apply_patch(patch.clone());
@@ -142,6 +167,16 @@ impl HistogramProcessor {
         self.reference_times_ns.write().clear();
     }
 
+    /// Builds a DA00 (Data Array 00) binary message from the current histogram state.
+    ///
+    /// # Arguments
+    /// * `cfg` - The current runtime configuration.
+    /// * `acc` - The current accumulator state.
+    /// * `reference_times_ns` - The current reference times (in nanoseconds).
+    /// * `frame_totals` - The current frame totals.
+    ///
+    /// # Returns
+    /// Returns a binary vector containing the DA00 message.
     fn build_da00(
         &self,
         cfg: &RuntimeConfig,
@@ -322,6 +357,15 @@ impl HistogramProcessor {
 
 #[async_trait]
 impl Processor for HistogramProcessor {
+    /// Handles incoming event data.
+    /// This function processes the event data, updates the histogram accumulators, and triggers
+    /// the generation of output messages when enough data has been received.
+    ///
+    /// # Arguments
+    /// * `data` - A byte slice containing the event data.
+    ///
+    /// # Returns
+    /// Returns an optional `Output` containing the generated message bytes.
     async fn handle_data(&self, data: &[u8]) -> Result<Option<Output>> {
         let msg = flatbuffers::root::<fb_ev44::Event44Message>(data).context("decode ev44")?;
 
@@ -410,6 +454,14 @@ impl Processor for HistogramProcessor {
         Ok(None)
     }
 
+    /// Handles incoming commands for the processor.
+    /// This function processes configuration requests and resets for the processor.
+    ///
+    /// # Arguments
+    /// * `cmd` - The command to process.
+    ///
+    /// # Returns
+    /// Returns an optional byte vector containing the response to the command.
     async fn handle_command(&self, cmd: super::ProcessorCommand) -> Result<Option<Bytes>> {
         match cmd {
             super::ProcessorCommand::GetConfig => {

@@ -10,13 +10,20 @@ use serde_json::Value;
 use tokio::{select, sync::watch, task::JoinHandle};
 
 pub struct Engine {
-    consumer_factory: Arc<dyn ConsumerFactory>,
-    producer_factory: Arc<dyn ProducerFactory>,
-    processor: Arc<dyn Processor>,
-    initial_cfg: RuntimeConfig,
+    consumer_factory: Arc<dyn ConsumerFactory>, // Factory for creating Kafka consumers.
+    producer_factory: Arc<dyn ProducerFactory>, // Factory for creating Kafka producers.
+    processor: Arc<dyn Processor>,              // The core processing logic.
+    initial_cfg: RuntimeConfig,                 // Initial runtime configuration.
 }
 
 impl Engine {
+    /// Creates a new `Engine` instance.
+    ///
+    /// # Arguments
+    /// * `consumer_factory` - Factory for creating consumers.
+    /// * `producer_factory` - Factory for creating producers.
+    /// * `processor` - The core processing logic.
+    /// * `initial_cfg` - Initial runtime configuration.
     pub fn new(
         consumer_factory: Arc<dyn ConsumerFactory>,
         producer_factory: Arc<dyn ProducerFactory>,
@@ -31,6 +38,10 @@ impl Engine {
         }
     }
 
+    /// Starts the engine by spawning configuration and data processing loops.
+    ///
+    /// # Returns
+    /// A future that resolves when the engine stops running.
     pub async fn run(self) -> Result<impl std::future::Future<Output = ()>> {
         let prod = self.producer_factory.create().await?;
         let (topic_tx, topic_rx) = watch::channel(self.initial_cfg.input_topic.clone());
@@ -47,6 +58,12 @@ impl Engine {
         })
     }
 
+    /// Spawns a task to handle configuration updates.
+    ///
+    /// # Arguments
+    /// * `prod` - The Kafka producer instance.
+    /// * `topic_tx` - A channel to update the input topic.
+    /// * `cfg` - The runtime configuration.
     async fn spawn_config_loop(
         &self,
         prod: Arc<dyn Producer>,
@@ -82,6 +99,12 @@ impl Engine {
         Ok(h)
     }
 
+    /// Spawns a task to handle data processing.
+    ///
+    /// # Arguments
+    /// * `prod` - The Kafka producer instance.
+    /// * `topic_rx` - A channel to receive updates for the input topic.
+    /// * `cfg` - The runtime configuration.
     async fn spawn_data_loop(
         &self,
         prod: Arc<dyn Producer>,
@@ -128,6 +151,14 @@ impl Engine {
     }
 }
 
+/// Handles configuration messages received from the Kafka topic.
+///
+/// # Arguments
+/// * `processor` - The core processing logic.
+/// * `prod` - The Kafka producer instance.
+/// * `status_topic` - The topic to send status updates to.
+/// * `topic_tx` - A channel to update the input topic.
+/// * `m` - The received input message.
 async fn handle_config_message(
     processor: &Arc<dyn crate::processor::Processor>,
     prod: &Arc<dyn Producer>,
@@ -169,6 +200,13 @@ async fn handle_config_message(
     Ok(())
 }
 
+/// Handles data messages received from the Kafka topic.
+///
+/// # Arguments
+/// * `processor` - The core processing logic.
+/// * `prod` - The Kafka producer instance.
+/// * `output_topic` - The topic to send processed data to.
+/// * `m` - The received input message.
 async fn handle_data_message(
     processor: &Arc<dyn crate::processor::Processor>,
     prod: &Arc<dyn Producer>,

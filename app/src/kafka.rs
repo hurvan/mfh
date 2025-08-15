@@ -11,12 +11,19 @@ use rdkafka::{
     ClientConfig, Message,
 };
 
+/// A Kafka producer for sending messages to Kafka topics.
 pub struct KafkaProducer {
-    inner: FutureProducer,
+    inner: FutureProducer, // The underlying Kafka producer instance.
 }
 
 #[async_trait]
 impl Producer for KafkaProducer {
+    /// Produces a message to a Kafka topic.
+    ///
+    /// # Arguments
+    /// * `topic` - The Kafka topic to send the message to.
+    /// * `key` - An optional key for the message.
+    /// * `payload` - The message payload.
     async fn produce(&self, topic: &str, key: Option<&[u8]>, payload: &[u8]) -> Result<()> {
         let record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(topic)
             .key(key.unwrap_or(&[]))
@@ -29,13 +36,18 @@ impl Producer for KafkaProducer {
     }
 }
 
+/// A Kafka consumer for receiving messages from Kafka topics.
 pub struct KafkaConsumer {
-    _topics: Vec<String>,
-    inner: StreamConsumer,
+    _topics: Vec<String>,  // The list of topics the consumer is subscribed to.
+    inner: StreamConsumer, // The underlying Kafka consumer instance.
 }
 
 #[async_trait]
 impl Consumer for KafkaConsumer {
+    /// Polls for a new message from the Kafka topics.
+    ///
+    /// # Returns
+    /// An optional `InputMessage` if a message is available.
     async fn poll(&self) -> Result<Option<InputMessage>> {
         match self.inner.recv().await {
             Err(e) => Err(anyhow::anyhow!(e)),
@@ -55,14 +67,18 @@ impl Consumer for KafkaConsumer {
     }
 }
 
+/// A factory for creating Kafka producers.
 pub struct KafkaProducerFactory {
-    client_config: HashMap<String, String>,
+    client_config: HashMap<String, String>, // Configuration for the Kafka producer.
 }
+
+/// A factory for creating Kafka consumers.
 pub struct KafkaConsumerFactory {
-    client_config: HashMap<String, String>,
+    client_config: HashMap<String, String>, // Configuration for the Kafka consumer.
 }
 
 impl KafkaProducerFactory {
+    /// Creates a new `KafkaProducerFactory` from environment variables.
     pub fn from_env() -> Result<Self> {
         let mut cfg = HashMap::new();
         cfg.insert(
@@ -76,7 +92,9 @@ impl KafkaProducerFactory {
         Ok(Self { client_config: cfg })
     }
 }
+
 impl KafkaConsumerFactory {
+    /// Creates a new `KafkaConsumerFactory` from environment variables.
     pub fn from_env() -> Result<Self> {
         let mut cfg = HashMap::new();
         cfg.insert(
@@ -95,6 +113,7 @@ impl KafkaConsumerFactory {
 
 #[async_trait]
 impl ProducerFactory for KafkaProducerFactory {
+    /// Creates a new Kafka producer instance.
     async fn create(&self) -> Result<Arc<dyn Producer>> {
         let mut cc = ClientConfig::new();
         for (k, v) in &self.client_config {
@@ -107,6 +126,10 @@ impl ProducerFactory for KafkaProducerFactory {
 
 #[async_trait]
 impl ConsumerFactory for KafkaConsumerFactory {
+    /// Creates a new Kafka consumer instance for the specified topics.
+    ///
+    /// # Arguments
+    /// * `topics` - A list of topics to subscribe to.
     async fn create(&self, topics: &[String]) -> Result<Box<dyn Consumer>> {
         let mut cc = ClientConfig::new();
         for (k, v) in &self.client_config {

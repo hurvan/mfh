@@ -2,30 +2,51 @@ use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-/// A single message pulled from a broker.
+/// Represents a single message pulled from a broker.
 #[derive(Clone, Debug)]
 pub struct InputMessage {
-    pub topic: String,
-    pub key: Option<Bytes>,
-    pub payload: Bytes,
-    pub timestamp_millis: Option<i64>,
+    pub topic: String,                 // The topic from which the message was received.
+    pub key: Option<Bytes>,            // An optional key associated with the message.
+    pub payload: Bytes,                // The actual data of the message.
+    pub timestamp_millis: Option<i64>, // The timestamp of the message in milliseconds.
 }
 
+/// A trait for producing messages to a broker.
 #[async_trait]
 pub trait Producer: Send + Sync {
+    /// Produces a message to the specified topic.
+    ///
+    /// # Arguments
+    /// * `topic` - The topic to which the message will be sent.
+    /// * `key` - An optional key for the message.
+    /// * `payload` - The data to be sent.
     async fn produce(&self, topic: &str, key: Option<&[u8]>, payload: &[u8]) -> Result<()>;
 }
+
+/// A trait for consuming messages from a broker.
 #[async_trait]
 pub trait Consumer: Send + Sync {
+    /// Polls for a new message from the broker.
+    ///
+    /// # Returns
+    /// An optional `InputMessage` if a message is available.
     async fn poll(&self) -> Result<Option<InputMessage>>;
 }
 
+/// A factory trait for creating `Producer` instances.
 #[async_trait]
 pub trait ProducerFactory: Send + Sync {
+    /// Creates a new `Producer` instance.
     async fn create(&self) -> Result<std::sync::Arc<dyn Producer>>;
 }
+
+/// A factory trait for creating `Consumer` instances.
 #[async_trait]
 pub trait ConsumerFactory: Send + Sync {
+    /// Creates a new `Consumer` instance for the specified topics.
+    ///
+    /// # Arguments
+    /// * `topics` - A list of topics to subscribe to.
     async fn create(&self, topics: &[String]) -> Result<Box<dyn Consumer>>;
 }
 
@@ -40,16 +61,20 @@ pub mod fake {
     };
     use tokio::time::sleep;
 
+    /// An in-memory broker for testing purposes.
     #[derive(Clone)]
     pub struct InMemoryBroker {
         inner: Arc<Mutex<HashMap<String, VecDeque<InputMessage>>>>,
     }
     impl InMemoryBroker {
+        /// Creates a new `InMemoryBroker` instance.
         pub fn new() -> Self {
             Self {
                 inner: Arc::new(Mutex::new(HashMap::new())),
             }
         }
+
+        /// Pushes a message to the specified topic.
         pub fn push(&self, topic: &str, payload: impl Into<Bytes>) {
             let mut m = self.inner.lock();
             m.entry(topic.to_string())
@@ -61,11 +86,14 @@ pub mod fake {
                     timestamp_millis: None,
                 });
         }
+
+        /// Pops a message from the specified topic.
         pub fn pop(&self, topic: &str) -> Option<InputMessage> {
             self.inner.lock().get_mut(topic).and_then(|q| q.pop_front())
         }
     }
 
+    /// A fake producer for testing purposes.
     pub struct FakeProducer {
         broker: InMemoryBroker,
     }
@@ -82,6 +110,7 @@ pub mod fake {
         }
     }
 
+    /// A fake consumer for testing purposes.
     pub struct FakeConsumer {
         broker: InMemoryBroker,
         topics: Vec<String>,
@@ -99,9 +128,12 @@ pub mod fake {
         }
     }
 
+    /// A factory for creating fake producers.
     pub struct FakeProducerFactory {
         pub broker: InMemoryBroker,
     }
+
+    /// A factory for creating fake consumers.
     pub struct FakeConsumerFactory {
         pub broker: InMemoryBroker,
     }
@@ -114,6 +146,7 @@ pub mod fake {
             }))
         }
     }
+
     #[async_trait]
     impl ConsumerFactory for FakeConsumerFactory {
         async fn create(&self, topics: &[String]) -> anyhow::Result<Box<dyn Consumer>> {

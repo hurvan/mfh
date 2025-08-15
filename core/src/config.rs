@@ -1,31 +1,38 @@
 use serde::{Deserialize, Serialize};
 
+/// Commands for configuring the runtime behavior of the system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConfigCommand {
+    /// Set a new configuration.
     Set { config: RuntimeConfigPatch },
+    /// Retrieve the current configuration.
     GetConfig,
+    /// Reset all accumulators.
     ResetAccumulators,
 }
 
+/// Represents the runtime configuration of the system.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
-    pub input_topic: String,
-    pub config_topic: String,
-    pub status_topic: String,
-    pub output_topic: String,
+    pub input_topic: String,  // The topic for incoming data.
+    pub config_topic: String, // The topic for configuration commands.
+    pub status_topic: String, // The topic for status updates.
+    pub output_topic: String, // The topic for outgoing data.
 
-    pub source_name: String,
+    pub source_name: String, // The name of the data source.
 
-    pub n_bins: usize,
-    pub tof_min_ns: f64,
-    pub tof_max_ns: f64,
-    pub shape_rows: usize,
-    pub shape_cols: usize,
+    pub n_bins: usize,     // Number of bins for histogramming.
+    pub tof_min_ns: f64,   // Minimum time-of-flight value (in nanoseconds).
+    pub tof_max_ns: f64,   // Maximum time-of-flight value (in nanoseconds).
+    pub shape_rows: usize, // Number of rows for 2D histograms.
+    pub shape_cols: usize, // Number of columns for 2D histograms.
 
-    pub flush_every_messages: usize,
+    pub flush_every_messages: usize, // Number of messages to process before flushing.
 }
+
 impl Default for RuntimeConfig {
+    /// Provides a default runtime configuration.
     fn default() -> Self {
         Self {
             input_topic: std::env::var("INPUT_TOPIC").unwrap_or_else(|_| "data_topic".into()),
@@ -43,20 +50,25 @@ impl Default for RuntimeConfig {
     }
 }
 
+/// Represents a patch for updating the runtime configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RuntimeConfigPatch {
-    pub input_topic: Option<String>,
-    pub source_name: Option<String>,
-    pub n_bins: Option<usize>,
-    pub tof_min_ns: Option<f64>,
-    pub tof_max_ns: Option<f64>,
-    pub shape_rows: Option<usize>,
-    pub shape_cols: Option<usize>,
-    pub flush_every_messages: Option<usize>,
-    pub output_topic: Option<String>,
+    pub input_topic: Option<String>,         // Optional new input topic.
+    pub source_name: Option<String>,         // Optional new source name.
+    pub n_bins: Option<usize>,               // Optional new number of bins.
+    pub tof_min_ns: Option<f64>,             // Optional new minimum ToF value.
+    pub tof_max_ns: Option<f64>,             // Optional new maximum ToF value.
+    pub shape_rows: Option<usize>,           // Optional new number of rows for 2D histograms.
+    pub shape_cols: Option<usize>,           // Optional new number of columns for 2D histograms.
+    pub flush_every_messages: Option<usize>, // Optional new flush threshold.
+    pub output_topic: Option<String>,        // Optional new output topic.
 }
 
 impl RuntimeConfig {
+    /// Applies a patch to the current configuration.
+    ///
+    /// # Arguments
+    /// * `p` - The patch to apply.
     pub fn apply_patch(&mut self, p: RuntimeConfigPatch) {
         macro_rules! setif {
             ($field:ident) => {
