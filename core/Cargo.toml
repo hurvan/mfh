@@ -1,0 +1,30 @@
+[package]
+name = "mfh-core"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "mfh_core"
+
+[dependencies]
+schemas = { path = "../schemas" }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+flatbuffers = { workspace = true }
+futures = { workspace = true }
+parking_lot = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+bytemuck = { workspace = true }
+
+[dev-dependencies]
+schemas = { path = "../schemas" }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+bytemuck = { workspace = true }
+flatbuffers = { workspace = true }
