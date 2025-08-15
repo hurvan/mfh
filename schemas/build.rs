@@ -4,7 +4,6 @@ fn main() -> anyhow::Result<()> {
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let schema_dir = PathBuf::from("schemas");
 
-
     let status = Command::new("flatc")
         .args([
             "--rust",
@@ -25,4 +24,3 @@ fn main() -> anyhow::Result<()> {
     println!("cargo:rerun-if-changed=schemas/da00.fbs");
     Ok(())
 }
-

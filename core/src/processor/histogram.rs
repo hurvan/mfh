@@ -55,9 +55,10 @@ impl Accumulators {
     fn off_0d(&self, b: usize) -> usize {
         b
     }
+
     #[inline]
     fn off_2d(&self, y: usize, x: usize, b: usize) -> usize {
-        (y * self.cols + x) * self.n_bins + b
+        b * (self.rows * self.cols) + (y * self.cols + x)
     }
 
     fn touch_0d(&mut self, tof_ns: f64) {
@@ -66,6 +67,7 @@ impl Accumulators {
             self.counts[ix] += 1;
         }
     }
+
     fn touch_2d(&mut self, y: usize, x: usize, tof_ns: f64) {
         if let Some(b) = self.bin_index(tof_ns) {
             if y < self.rows && x < self.cols {
@@ -84,6 +86,13 @@ impl Accumulators {
         v
     }
 
+    fn edges_i64(&self) -> Vec<i64> {
+        let n = self.n_bins as i64;
+        let low = self.tof_min_ns as i64;
+        let high = self.tof_max_ns as i64;
+        (0..=n).map(|i| low + (i * (high - low)) / n).collect()
+    }
+
     fn clear(&mut self) {
         for c in &mut self.counts {
             *c = 0;
@@ -94,6 +103,8 @@ impl Accumulators {
 pub struct HistogramProcessor {
     cfg: RwLock<RuntimeConfig>,
     acc: RwLock<Accumulators>,
+    frame_totals: RwLock<Vec<i64>>,
+    reference_times_ns: RwLock<Vec<u64>>,
     inflight_count: AtomicUsize,
 }
 
@@ -109,6 +120,8 @@ impl HistogramProcessor {
         Self {
             cfg: RwLock::new(cfg),
             acc: RwLock::new(acc),
+            frame_totals: RwLock::new(Vec::new()),
+            reference_times_ns: RwLock::new(Vec::new()),
             inflight_count: AtomicUsize::new(0),
         }
     }
@@ -125,83 +138,186 @@ impl HistogramProcessor {
             cfg.tof_max_ns,
         );
         self.inflight_count.store(0, Ordering::SeqCst);
+        self.frame_totals.write().clear();
+        self.reference_times_ns.write().clear();
     }
 
-    fn build_da00(&self, cfg: &RuntimeConfig, acc: &Accumulators, pulse_ts_ns: i64)
-    -> Result<Vec<u8>>
-{
-    let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(1024);
+    fn build_da00(
+        &self,
+        cfg: &RuntimeConfig,
+        acc: &Accumulators,
+        reference_times_ns: &[u64],
+        frame_totals: &[i64],
+    ) -> Result<Vec<u8>> {
+        let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(4096);
 
-    // counts -> bytes
-    let counts_bytes: &[u8] = bytemuck::cast_slice(&acc.counts);
-    let counts_data = builder.create_vector(counts_bytes);
+        // ---- Precompute common strings ----
+        let s_src = builder.create_string(&cfg.source_name);
+        let s_signal = builder.create_string("signal");
+        let s_counts_unit = builder.create_string("counts");
+        let s_frame_time = builder.create_string("frame_time");
+        let s_nsec = builder.create_string("nsec");
+        let s_x = builder.create_string("x");
+        let s_y = builder.create_string("y");
+        let s_ref_time = builder.create_string("reference_time");
+        let s_frame_total = builder.create_string("frame_total");
 
-    let shape_vec = if cfg.shape_rows == 0 && cfg.shape_cols == 0 {
-        builder.create_vector(&[acc.n_bins as i64])
-    } else {
-        builder.create_vector(&[acc.rows as i64, acc.cols as i64, acc.n_bins as i64])
-    };
+        // ---- SIGNAL payload (int64) ----
+        let signal_bytes: &[u8] = bytemuck::cast_slice(&acc.counts);
+        let signal_data = builder.create_vector(signal_bytes);
 
-    let ax_tof = builder.create_string("tof");
-    let axes_vec = if cfg.shape_rows == 0 && cfg.shape_cols == 0 {
-        builder.create_vector(&[ax_tof])
-    } else {
-        let ax_y = builder.create_string("y");
-        let ax_x = builder.create_string("x");
-        builder.create_vector(&[ax_y, ax_x, ax_tof])
-    };
+        // Shapes / axes labels
+        let (shape_vec, axes_vec, mut extra_axes_vars) = if acc.rows == 0 && acc.cols == 0 {
+            let shp = builder.create_vector(&[acc.n_bins as i64]);
+            let axs = builder.create_vector(&[s_frame_time]);
+            (shp, axs, Vec::new())
+        } else {
+            // shape [N, Y, X], axes ["frame_time","y","x"]
+            let shp = builder.create_vector(&[acc.n_bins as i64, acc.rows as i64, acc.cols as i64]);
+            let axs = builder.create_vector(&[s_frame_time, s_y, s_x]);
 
-    let name_counts = builder.create_string("counts");
-    let unit_counts = builder.create_string("counts");
-    let counts_var = fb_da00::da00_Variable::create(
-        &mut builder,
-        &fb_da00::da00_VariableArgs {
-            name: Some(name_counts),
-            unit: Some(unit_counts),
-            label: None,
-            source: None,
-            data_type: fb_da00::da00_dtype::uint64,
-            axes: Some(axes_vec),
-            shape: Some(shape_vec),
-            data: Some(counts_data),
-        },
-    );
+            // x axis var
+            let x_vals: Vec<i64> = (0..acc.cols as i64).collect();
+            let x_bytes: &[u8] = bytemuck::cast_slice(&x_vals);
+            let x_data = builder.create_vector(x_bytes);
+            let x_shape = builder.create_vector(&[acc.cols as i64]);
+            let x_axes = builder.create_vector(&[s_x]);
+            let x_unit = builder.create_string("pixel");
+            let x_var = fb_da00::da00_Variable::create(
+                &mut builder,
+                &fb_da00::da00_VariableArgs {
+                    name: Some(s_x),
+                    unit: Some(x_unit),
+                    label: None,
+                    source: Some(s_src),
+                    data_type: fb_da00::da00_dtype::int64,
+                    axes: Some(x_axes),
+                    shape: Some(x_shape),
+                    data: Some(x_data),
+                },
+            );
 
-    let edges: Vec<f64> = acc.edges();
-    let edges_bytes: &[u8] = bytemuck::cast_slice(&edges);
-    let edges_data = builder.create_vector(edges_bytes);
-    let edges_shape = builder.create_vector(&[edges.len() as i64]);
-    let edges_name = builder.create_string("tof_edges");
-    let edges_unit = builder.create_string("ns");
-    let edges_axes = builder.create_vector(&[ax_tof]);
-    let edges_var = fb_da00::da00_Variable::create(
-        &mut builder,
-        &fb_da00::da00_VariableArgs {
-            name: Some(edges_name),
-            unit: Some(edges_unit),
-            label: None,
-            source: None,
-            data_type: fb_da00::da00_dtype::float64,
-            axes: Some(edges_axes),
-            shape: Some(edges_shape),
-            data: Some(edges_data),
-        },
-    );
+            // y axis var
+            let y_vals: Vec<i64> = (0..acc.rows as i64).collect();
+            let y_bytes: &[u8] = bytemuck::cast_slice(&y_vals);
+            let y_data = builder.create_vector(y_bytes);
+            let y_shape = builder.create_vector(&[acc.rows as i64]);
+            let y_axes = builder.create_vector(&[s_y]);
+            let y_unit = builder.create_string("pixel");
+            let y_var = fb_da00::da00_Variable::create(
+                &mut builder,
+                &fb_da00::da00_VariableArgs {
+                    name: Some(s_y),
+                    unit: Some(y_unit),
+                    label: None,
+                    source: Some(s_src),
+                    data_type: fb_da00::da00_dtype::int64,
+                    axes: Some(y_axes),
+                    shape: Some(y_shape),
+                    data: Some(y_data),
+                },
+            );
 
-    let data_vec = builder.create_vector(&[counts_var, edges_var]);
-    let src = builder.create_string(&cfg.source_name);
-    let da = fb_da00::da00_DataArray::create(
-        &mut builder,
-        &fb_da00::da00_DataArrayArgs {
-            source_name: Some(src),
-            timestamp: pulse_ts_ns,
-            data: Some(data_vec),
-        },
-    );
-    builder.finish(da, Some("da00"));
-    Ok(builder.finished_data().to_vec())
-}
+            (shp, axs, vec![y_var, x_var]) // order to match Python: y, then x
+        };
 
+        // signal var
+        let signal_var = fb_da00::da00_Variable::create(
+            &mut builder,
+            &fb_da00::da00_VariableArgs {
+                name: Some(s_signal),
+                unit: Some(s_counts_unit),
+                label: None,
+                source: Some(s_src),
+                data_type: fb_da00::da00_dtype::int64, // Python uses int64
+                axes: Some(axes_vec),
+                shape: Some(shape_vec),
+                data: Some(signal_data),
+            },
+        );
+
+        // frame_time (edges, int64)
+        let edges: Vec<i64> = acc.edges_i64();
+        let edges_bytes: &[u8] = bytemuck::cast_slice(&edges);
+        let edges_data = builder.create_vector(edges_bytes);
+        let edges_shape = builder.create_vector(&[edges.len() as i64]);
+        let edges_axes = builder.create_vector(&[s_frame_time]);
+        let frame_time_var = fb_da00::da00_Variable::create(
+            &mut builder,
+            &fb_da00::da00_VariableArgs {
+                name: Some(s_frame_time),
+                unit: Some(s_nsec),
+                label: None,
+                source: Some(s_src),
+                data_type: fb_da00::da00_dtype::int64,
+                axes: Some(edges_axes),
+                shape: Some(edges_shape),
+                data: Some(edges_data),
+            },
+        );
+
+        // reference_time (uint64)
+        let rt_bytes: &[u8] = bytemuck::cast_slice(reference_times_ns);
+        let rt_data = builder.create_vector(rt_bytes);
+        let rt_shape = builder.create_vector(&[reference_times_ns.len() as i64]);
+        let rt_axes = builder.create_vector(&[s_ref_time]);
+        let rt_var = fb_da00::da00_Variable::create(
+            &mut builder,
+            &fb_da00::da00_VariableArgs {
+                name: Some(s_ref_time),
+                unit: Some(s_nsec),
+                label: None,
+                source: Some(s_src),
+                data_type: fb_da00::da00_dtype::uint64,
+                axes: Some(rt_axes),
+                shape: Some(rt_shape),
+                data: Some(rt_data),
+            },
+        );
+
+        // frame_total (int64)
+        let ft_bytes: &[u8] = bytemuck::cast_slice(frame_totals);
+        let ft_data = builder.create_vector(ft_bytes);
+        let ft_shape = builder.create_vector(&[frame_totals.len() as i64]);
+        let ft_axes = builder.create_vector(&[s_ref_time]);
+        let ft_var = fb_da00::da00_Variable::create(
+            &mut builder,
+            &fb_da00::da00_VariableArgs {
+                name: Some(s_frame_total),
+                unit: Some(s_counts_unit),
+                label: None,
+                source: Some(s_src),
+                data_type: fb_da00::da00_dtype::int64,
+                axes: Some(ft_axes),
+                shape: Some(ft_shape),
+                data: Some(ft_data),
+            },
+        );
+
+        // Order to match Python:
+        // 0D: [signal, frame_time, reference_time, frame_total]
+        // 2D: [signal, frame_time, y, x, reference_time, frame_total]
+        let mut vars = vec![signal_var, frame_time_var];
+        vars.extend(extra_axes_vars);
+        vars.push(rt_var);
+        vars.push(ft_var);
+
+        let data_vec = builder.create_vector(&vars);
+
+        // timestamp = latest reference_time
+        let ts = reference_times_ns.iter().copied().max().unwrap_or(0) as i64;
+
+        let da = fb_da00::da00_DataArray::create(
+            &mut builder,
+            &fb_da00::da00_DataArrayArgs {
+                source_name: Some(s_src),
+                timestamp: ts,
+                data: Some(data_vec),
+            },
+        );
+        builder.finish(da, Some("da00"));
+        Ok(builder.finished_data().to_vec())
+    }
 }
 
 #[async_trait]
@@ -233,11 +349,15 @@ impl Processor for HistogramProcessor {
             .ok_or_else(|| anyhow::anyhow!("time_of_flight missing"))?;
         let pix = msg.pixel_id();
 
+        let mut added_this_frame: i64 = 0;
         let mut acc = self.acc.write();
         if cfg.shape_rows == 0 && cfg.shape_cols == 0 {
             for i in 0..tof.len() {
                 let t_ns = tof.get(i) as f64;
-                acc.touch_0d(t_ns);
+                if acc.bin_index(t_ns).is_some() {
+                    acc.touch_0d(t_ns);
+                    added_this_frame += 1;
+                }
             }
         } else {
             let pix = pix.ok_or_else(|| anyhow::anyhow!("pixel_id required for 2D shape"))?;
@@ -251,24 +371,41 @@ impl Processor for HistogramProcessor {
             let max_id = (acc.rows * acc.cols) as i32;
             for i in 0..tof.len() {
                 let t_ns = tof.get(i) as f64;
-                let pid = pix.get(i);
-                if pid >= 0 && pid < max_id as i32 {
+                let pid = pix.get(i) - 1; // <-- 1-based -> 0-based
+                if pid >= 0 && pid < max_id {
                     let p = pid as usize;
                     let y = p / acc.cols;
                     let x = p % acc.cols;
-                    acc.touch_2d(y, x, t_ns);
+                    if acc.bin_index(t_ns).is_some() {
+                        acc.touch_2d(y, x, t_ns);
+                        added_this_frame += 1;
+                    }
                 }
             }
         }
 
-    let n = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
-    if n >= cfg.flush_every_messages {
-        let out = self.build_da00(&cfg, &acc, pulse_ts_ns)?;
-        acc.clear();
-        self.inflight_count.store(0, Ordering::SeqCst);
-        tracing::debug!("flushing {} messages", n);
-        return Ok(Some(Output { bytes: Bytes::from(out) }));
-    }
+        self.frame_totals.write().push(added_this_frame);
+        self.reference_times_ns.write().push(pulse_ts_ns as u64);
+
+        let n = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
+        if n >= cfg.flush_every_messages {
+            let rts = self.reference_times_ns.read().clone();
+            let fts = self.frame_totals.read().clone();
+
+            // build while we still hold the counts write lock (no inner locks)
+            let out = self.build_da00(&cfg, &acc, &rts, &fts)?;
+
+            // clear all state for the next batch
+            acc.clear();
+            self.inflight_count.store(0, Ordering::SeqCst);
+            self.frame_totals.write().clear();
+            self.reference_times_ns.write().clear();
+
+            tracing::debug!("flushing {} messages", n);
+            return Ok(Some(Output {
+                bytes: Bytes::from(out),
+            }));
+        }
 
         Ok(None)
     }

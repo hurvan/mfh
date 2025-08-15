@@ -35,12 +35,12 @@ impl Engine {
         let prod = self.producer_factory.create().await?;
         let (topic_tx, topic_rx) = watch::channel(self.initial_cfg.input_topic.clone());
 
-        let config_task =
-            self.spawn_config_loop(prod.clone(), topic_tx.clone(), self.initial_cfg.clone())
-                .await?;
-        let data_task =
-            self.spawn_data_loop(prod.clone(), topic_rx, self.initial_cfg.clone())
-                .await?;
+        let config_task = self
+            .spawn_config_loop(prod.clone(), topic_tx.clone(), self.initial_cfg.clone())
+            .await?;
+        let data_task = self
+            .spawn_data_loop(prod.clone(), topic_rx, self.initial_cfg.clone())
+            .await?;
 
         Ok(async move {
             let _ = tokio::join!(config_task, data_task);
@@ -69,14 +69,9 @@ impl Engine {
                     }
                     Ok(None) => {}
                     Ok(Some(m)) => {
-                        if let Err(e) = handle_config_message(
-                            &processor,
-                            &prod,
-                            &status_topic,
-                            &topic_tx,
-                            m,
-                        )
-                        .await
+                        if let Err(e) =
+                            handle_config_message(&processor, &prod, &status_topic, &topic_tx, m)
+                                .await
                         {
                             tracing::warn!("Config message failed: {e:?}");
                         }
@@ -145,7 +140,10 @@ async fn handle_config_message(
 
     match cmd {
         ConfigCommand::GetConfig => {
-            if let Some(reply) = processor.handle_command(ProcessorCommand::GetConfig).await? {
+            if let Some(reply) = processor
+                .handle_command(ProcessorCommand::GetConfig)
+                .await?
+            {
                 prod.produce(status_topic, None, &reply).await?;
             }
         }
@@ -156,9 +154,9 @@ async fn handle_config_message(
         }
         ConfigCommand::Set { config } => {
             if let Some(reply) = processor
-                .handle_command(ProcessorCommand::SetConfig(
-                    serde_json::to_value(config.clone())?,
-                ))
+                .handle_command(ProcessorCommand::SetConfig(serde_json::to_value(
+                    config.clone(),
+                )?))
                 .await?
             {
                 prod.produce(status_topic, None, &reply).await?;

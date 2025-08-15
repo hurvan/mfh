@@ -18,8 +18,9 @@ pub struct KafkaProducer {
 #[async_trait]
 impl Producer for KafkaProducer {
     async fn produce(&self, topic: &str, key: Option<&[u8]>, payload: &[u8]) -> Result<()> {
-        let record: FutureRecord<'_, [u8], [u8]> =
-            FutureRecord::to(topic).key(key.unwrap_or(&[])).payload(payload);
+        let record: FutureRecord<'_, [u8], [u8]> = FutureRecord::to(topic)
+            .key(key.unwrap_or(&[]))
+            .payload(payload);
         self.inner
             .send(record, Timeout::After(Duration::from_secs(10)))
             .await
@@ -112,12 +113,7 @@ impl ConsumerFactory for KafkaConsumerFactory {
             cc.set(k, v);
         }
         let consumer: StreamConsumer = cc.create().context("create consumer")?;
-        consumer.subscribe(
-            &topics
-                .iter()
-                .map(|t| t.as_str())
-                .collect::<Vec<&str>>(),
-        )?;
+        consumer.subscribe(&topics.iter().map(|t| t.as_str()).collect::<Vec<&str>>())?;
         Ok(Box::new(KafkaConsumer {
             _topics: topics.to_vec(),
             inner: consumer,

@@ -13,7 +13,6 @@ use tracing_subscriber::{fmt, EnvFilter};
 mod kafka;
 use kafka::{KafkaConsumerFactory, KafkaProducerFactory};
 
-
 #[tokio::main]
 async fn main() -> Result<()> {
     fmt().with_env_filter(EnvFilter::from_default_env()).init();
@@ -26,10 +25,8 @@ async fn main() -> Result<()> {
     let processor = Arc::new(HistogramProcessor::new(initial_cfg.clone())) as Arc<dyn Processor>;
 
     // Real Kafka factories
-    let producer_factory =
-        Arc::new(KafkaProducerFactory::from_env()?) as Arc<dyn ProducerFactory>;
-    let consumer_factory =
-        Arc::new(KafkaConsumerFactory::from_env()?) as Arc<dyn ConsumerFactory>;
+    let producer_factory = Arc::new(KafkaProducerFactory::from_env()?) as Arc<dyn ProducerFactory>;
+    let consumer_factory = Arc::new(KafkaConsumerFactory::from_env()?) as Arc<dyn ConsumerFactory>;
 
     // Engine
     let engine = Engine::new(consumer_factory, producer_factory, processor, initial_cfg);
