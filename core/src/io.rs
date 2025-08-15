@@ -50,7 +50,7 @@ pub trait ConsumerFactory: Send + Sync {
     async fn create(&self, topics: &[String]) -> Result<Box<dyn Consumer>>;
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-utils"))]
 pub mod fake {
     use super::*;
     use parking_lot::Mutex;
