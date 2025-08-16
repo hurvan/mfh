@@ -16,7 +16,7 @@ use schemas::{da00 as fb_da00, ev44 as fb_ev44};
 /// This struct is responsible for binning and counting events based on their time-of-flight (ToF) values.
 struct Accumulators {
     // -------- Hot data used while counting --------
-    counts: Vec<u64>, // Stores the counts for each bin (exported as int64 bytes for compatibility).
+    counts: Vec<u32>, // Stores the counts for each bin (exported as int32 bytes for compatibility).
 
     // Shape information
     rows: usize,   // Number of rows in the 2D histogram (0 for 0D histograms).
@@ -186,7 +186,7 @@ impl HistogramProcessor {
     ) -> Result<Vec<u8>> {
         // Heuristically size the FlatBufferBuilder to avoid internal reallocations.
         // Payload dominates, so start with size of the signal array plus a small overhead.
-        let signal_bytes_len = acc.counts.len() * std::mem::size_of::<u64>();
+        let signal_bytes_len = acc.counts.len() * std::mem::size_of::<u32>();
         let mut builder =
             flatbuffers::FlatBufferBuilder::with_capacity(signal_bytes_len + 8 * 1024);
 
@@ -201,9 +201,9 @@ impl HistogramProcessor {
         let s_ref_time = builder.create_string("reference_time");
         let s_frame_total = builder.create_string("frame_total");
 
-        // ---- SIGNAL payload (int64 on the wire for compatibility with Python) ----
-        // NOTE: counts are u64 here, but are *reinterpreted* as int64 bytes when serialized.
-        // If counts could exceed i64::MAX, consider exporting as uint64 in the schema instead.
+        // ---- SIGNAL payload (int32 on the wire for compatibility with Python) ----
+        // NOTE: counts are u32 here, but are *reinterpreted* as int32 bytes when serialized.
+        // If counts could exceed i32::MAX, consider exporting as uint32 in the schema instead.
         let signal_bytes: &[u8] = bytemuck::cast_slice(&acc.counts);
         let signal_data = builder.create_vector(signal_bytes);
 

@@ -49,6 +49,18 @@ fn read_i64_le(bytes: &[u8]) -> Vec<i64> {
         .collect()
 }
 
+/// Read a FlatBuffers Vector<u8> containing little-endian i32s.
+fn read_i32_le(bytes: &[u8]) -> Vec<i32> {
+    assert!(
+        bytes.len() % 4 == 0,
+        "i32 payload length must be multiple of 4"
+    );
+    bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
 /// Read a FlatBuffers Vector<u8> containing little-endian u64s.
 fn read_u64_le(bytes: &[u8]) -> Vec<u64> {
     assert!(
@@ -61,7 +73,7 @@ fn read_u64_le(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-fn reshape_to_3d(signal: Vec<i64>, depth: usize, rows: usize, cols: usize) -> Vec<Vec<Vec<i64>>> {
+fn reshape_to_3d(signal: Vec<i32>, depth: usize, rows: usize, cols: usize) -> Vec<Vec<Vec<i32>>> {
     assert_eq!(
         signal.len(),
         depth * rows * cols,
@@ -172,11 +184,11 @@ async fn end_to_end_flushes_14_messages_and_emits_correct_da00() {
         assert_eq!(shp.get(0), 14, "frame_total length");
     }
 
-    // Payloads (read as little-endian 64-bit integers)
-    // signal: int64[5] == [14,14,14,14,14]
+    // Payloads (read as little-endian 32-bit integers)
+    // signal: int32[5] == [14,14,14,14,14]
     {
         let raw = signal.data();
-        let vals: Vec<i64> = read_i64_le(raw.bytes());
+        let vals: Vec<i32> = read_i32_le(raw.bytes());
         assert_eq!(vals, vec![14, 14, 14, 14, 14]);
     }
 
@@ -343,8 +355,8 @@ async fn end_to_end_shaped_data_flushes_14_messages_and_emits_correct_da00() {
         assert_eq!(totals, vec![5i64; 14]); // 5 events per frame
     }
 
-    // signal: int64 flattened in [bin, y, x] order. Reshape to (5,3,5).
-    let flat_signal = read_i64_le(signal.data().bytes());
+    // signal: int32 flattened in [bin, y, x] order. Reshape to (5,3,5).
+    let flat_signal: Vec<i32> = read_i32_le(signal.data().bytes());
     assert_eq!(flat_signal.len(), (5 * 3 * 5) as usize);
     let s3 = reshape_to_3d(flat_signal, 5, 3, 5);
 
