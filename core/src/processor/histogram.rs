@@ -93,16 +93,6 @@ impl Accumulators {
         }
     }
 
-    /// Generates the edges of the ToF bins as a vector of `f64` values.
-    fn edges(&self) -> Vec<f64> {
-        let mut v = Vec::with_capacity(self.n_bins + 1);
-        let step = (self.tof_max_ns - self.tof_min_ns) / self.n_bins as f64;
-        for i in 0..=self.n_bins {
-            v.push(self.tof_min_ns + i as f64 * step);
-        }
-        v
-    }
-
     /// Generates the edges of the ToF bins as a vector of `i64` values.
     fn edges_i64(&self) -> Vec<i64> {
         let n = self.n_bins as i64;
@@ -202,7 +192,7 @@ impl HistogramProcessor {
         let signal_data = builder.create_vector(signal_bytes);
 
         // Shapes / axes labels
-        let (shape_vec, axes_vec, mut extra_axes_vars) = if acc.rows == 0 && acc.cols == 0 {
+        let (shape_vec, axes_vec, extra_axes_vars) = if acc.rows == 0 && acc.cols == 0 {
             let shp = builder.create_vector(&[acc.n_bins as i64]);
             let axs = builder.create_vector(&[s_frame_time]);
             (shp, axs, Vec::new())
