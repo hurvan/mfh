@@ -1,3 +1,4 @@
+use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{Output, Processor};
@@ -14,12 +15,25 @@ use schemas::{da00 as fb_da00, ev44 as fb_ev44};
 /// A struct to manage histogram accumulations.
 /// This struct is responsible for binning and counting events based on their time-of-flight (ToF) values.
 struct Accumulators {
-    counts: Vec<u64>, // Stores the counts for each bin.
-    rows: usize,      // Number of rows in the 2D histogram (0 for 0D histograms).
-    cols: usize,      // Number of columns in the 2D histogram (0 for 0D histograms).
-    n_bins: usize,    // Number of bins for the ToF axis.
-    tof_min_ns: f64,  // Minimum ToF value (in nanoseconds).
-    tof_max_ns: f64,  // Maximum ToF value (in nanoseconds).
+    // -------- Hot data used while counting --------
+    counts: Vec<u64>, // Stores the counts for each bin (exported as int64 bytes for compatibility).
+
+    // Shape information
+    rows: usize,   // Number of rows in the 2D histogram (0 for 0D histograms).
+    cols: usize,   // Number of columns in the 2D histogram (0 for 0D histograms).
+    n_bins: usize, // Number of bins for the ToF axis.
+    pixels: usize, // Convenience: rows * cols (0 for 0D).
+
+    // -------- Precomputed binning parameters (for speed & determinism) --------
+    // We use *integer* binning: fast, branch-light, and consistent with integer edges below.
+    tof_min_i64: i64, // Minimum ToF value, as an integer number of ns.
+    tof_max_i64: i64, // Maximum ToF value, as an integer number of ns (exclusive upper bound for binning).
+    width_u64: u64, // Range width = (tof_max_i64 - tof_min_i64) as u64; guaranteed >= 1 to avoid div-by-zero.
+
+    // -------- Prebuilt axes for FlatBuffers (these don't change between flushes) --------
+    edges_i64_cached: Vec<i64>, // ToF bin edges (length n_bins + 1).
+    x_vals_i64: Vec<i64>,       // 0..cols-1 (empty for 0D).
+    y_vals_i64: Vec<i64>,       // 0..rows-1 (empty for 0D).
 }
 
 impl Accumulators {
@@ -32,80 +46,72 @@ impl Accumulators {
     /// * `tof_min_ns` - Minimum ToF value (in nanoseconds).
     /// * `tof_max_ns` - Maximum ToF value (in nanoseconds).
     fn new(rows: usize, cols: usize, n_bins: usize, tof_min_ns: f64, tof_max_ns: f64) -> Self {
-        let len = if rows == 0 && cols == 0 {
-            n_bins // For 0D histograms, the length is just the number of bins.
+        // Compute overall size of the counts buffer.
+        // For 0D histograms, the length is just the number of bins.
+        // For 2D histograms, the length is rows * cols * bins.
+        let pixels = rows.saturating_mul(cols);
+        let len = if pixels == 0 { n_bins } else { pixels * n_bins };
+
+        // Precompute integer binning parameters once, so the hot loop doesn't do per-event divisions
+        // or float math. We clamp width to at least 1 to avoid division-by-zero.
+        let tof_min_i64 = tof_min_ns as i64;
+        let tof_max_i64 = tof_max_ns as i64;
+        let width_i64 = (tof_max_i64 - tof_min_i64).max(1); // >= 1
+        let width_u64 = width_i64 as u64;
+
+        // Prebuild axes arrays used when we serialize to FlatBuffers. These are constant for a given config,
+        // and building them once saves work at every flush.
+        let x_vals_i64 = if pixels == 0 {
+            Vec::new()
         } else {
-            rows * cols * n_bins // For 2D histograms, the length is rows * cols * bins.
+            (0..cols as i64).collect()
         };
+        let y_vals_i64 = if pixels == 0 {
+            Vec::new()
+        } else {
+            (0..rows as i64).collect()
+        };
+
+        // Precompute integer edges to match the integer binning math.
+        // Edges length is n_bins + 1, spanning [tof_min, tof_max] with integer steps.
+        let n_i64 = n_bins as i64;
+        let edges_i64_cached = (0..=n_i64)
+            .map(|i| tof_min_i64 + (i * (tof_max_i64 - tof_min_i64)) / n_i64)
+            .collect();
+
         Self {
             counts: vec![0; len],
             rows,
             cols,
             n_bins,
-            tof_min_ns,
-            tof_max_ns,
+            pixels,
+            tof_min_i64,
+            tof_max_i64,
+            width_u64,
+            edges_i64_cached,
+            x_vals_i64,
+            y_vals_i64,
         }
     }
 
-    /// Calculates the bin index for a given ToF value.
-    /// Returns `None` if the ToF value is outside the valid range.
-    #[inline]
-    fn bin_index(&self, tof_ns: f64) -> Option<usize> {
-        if tof_ns < self.tof_min_ns || tof_ns >= self.tof_max_ns {
-            return None; // ToF is out of range.
-        }
-        let frac = (tof_ns - self.tof_min_ns) / (self.tof_max_ns - self.tof_min_ns);
-        let idx = (frac * self.n_bins as f64).floor() as isize;
-        if idx < 0 || idx as usize >= self.n_bins {
-            None // Index is invalid.
-        } else {
-            Some(idx as usize) // Valid index.
-        }
-    }
-
-    /// Calculates the offset for a 0D histogram bin.
-    #[inline]
+    /// Calculates the offset for a 0D histogram bin (bin-major layout).
+    #[inline(always)]
     fn off_0d(&self, b: usize) -> usize {
+        // In 0D, there is only the bin dimension.
         b
     }
 
-    /// Calculates the offset for a 2D histogram bin.
-    #[inline]
-    fn off_2d(&self, y: usize, x: usize, b: usize) -> usize {
-        b * (self.rows * self.cols) + (y * self.cols + x)
+    /// Calculates the offset for a 2D histogram bin given linear pixel index and bin b (bin-major).
+    /// This avoids doing the y/x math (division and modulo) per event.
+    #[inline(always)]
+    fn off_bin_pixel(&self, b: usize, p_linear: usize) -> usize {
+        b * self.pixels + p_linear
     }
 
-    /// Increments the count for a 0D histogram bin based on the ToF value.
-    fn touch_0d(&mut self, tof_ns: f64) {
-        if let Some(b) = self.bin_index(tof_ns) {
-            let ix = self.off_0d(b);
-            self.counts[ix] += 1;
-        }
-    }
-
-    /// Increments the count for a 2D histogram bin based on the ToF value and pixel coordinates.
-    fn touch_2d(&mut self, y: usize, x: usize, tof_ns: f64) {
-        if let Some(b) = self.bin_index(tof_ns) {
-            if y < self.rows && x < self.cols {
-                let ix = self.off_2d(y, x, b);
-                self.counts[ix] += 1;
-            }
-        }
-    }
-
-    /// Generates the edges of the ToF bins as a vector of `i64` values.
-    fn edges_i64(&self) -> Vec<i64> {
-        let n = self.n_bins as i64;
-        let low = self.tof_min_ns as i64;
-        let high = self.tof_max_ns as i64;
-        (0..=n).map(|i| low + (i * (high - low)) / n).collect()
-    }
-
-    /// Clears all counts in the histogram.
+    /// Clears all counts in the histogram (fast fill).
     fn clear(&mut self) {
-        for c in &mut self.counts {
-            *c = 0;
-        }
+        // More concise and typically faster than a manual for-loop.
+        self.counts.fill(0);
     }
 }
 
@@ -144,6 +150,8 @@ impl HistogramProcessor {
     fn apply_patch(&self, patch: RuntimeConfigPatch) {
         let mut cfg = self.cfg.write();
         cfg.apply_patch(patch.clone());
+
+        // Rebuild accumulators with the new configuration.
         let mut acc = self.acc.write();
         *acc = Accumulators::new(
             cfg.shape_rows,
@@ -152,7 +160,9 @@ impl HistogramProcessor {
             cfg.tof_min_ns,
             cfg.tof_max_ns,
         );
-        self.inflight_count.store(0, Ordering::SeqCst);
+
+        // Reset batch state.
+        self.inflight_count.store(0, Ordering::Relaxed);
         self.frame_totals.write().clear();
         self.reference_times_ns.write().clear();
     }
@@ -174,7 +184,11 @@ impl HistogramProcessor {
         reference_times_ns: &[u64],
         frame_totals: &[i64],
     ) -> Result<Vec<u8>> {
-        let mut builder = flatbuffers::FlatBufferBuilder::with_capacity(4096);
+        // Heuristically size the FlatBufferBuilder to avoid internal reallocations.
+        // Payload dominates, so start with size of the signal array plus a small overhead.
+        let signal_bytes_len = acc.counts.len() * std::mem::size_of::<u64>();
+        let mut builder =
+            flatbuffers::FlatBufferBuilder::with_capacity(signal_bytes_len + 8 * 1024);
 
         // ---- Precompute common strings ----
         let s_src = builder.create_string(&cfg.source_name);
@@ -187,11 +201,15 @@ impl HistogramProcessor {
         let s_ref_time = builder.create_string("reference_time");
         let s_frame_total = builder.create_string("frame_total");
 
-        // ---- SIGNAL payload (int64) ----
+        // ---- SIGNAL payload (int64 on the wire for compatibility with Python) ----
+        // NOTE: counts are u64 here, but are *reinterpreted* as int64 bytes when serialized.
+        // If counts could exceed i64::MAX, consider exporting as uint64 in the schema instead.
         let signal_bytes: &[u8] = bytemuck::cast_slice(&acc.counts);
         let signal_data = builder.create_vector(signal_bytes);
 
-        // Shapes / axes labels
+        // Shapes / axes labels (we keep prior layout and ordering for compatibility):
+        // 0D: shape [N], axes ["frame_time"]
+        // 2D: shape [N, Y, X], axes ["frame_time", "y", "x"]
         let (shape_vec, axes_vec, extra_axes_vars) = if acc.rows == 0 && acc.cols == 0 {
             let shp = builder.create_vector(&[acc.n_bins as i64]);
             let axs = builder.create_vector(&[s_frame_time]);
@@ -201,9 +219,8 @@ impl HistogramProcessor {
             let shp = builder.create_vector(&[acc.n_bins as i64, acc.rows as i64, acc.cols as i64]);
             let axs = builder.create_vector(&[s_frame_time, s_y, s_x]);
 
-            // x axis var
-            let x_vals: Vec<i64> = (0..acc.cols as i64).collect();
-            let x_bytes: &[u8] = bytemuck::cast_slice(&x_vals);
+            // x axis var (use cached values)
+            let x_bytes: &[u8] = bytemuck::cast_slice(&acc.x_vals_i64);
             let x_data = builder.create_vector(x_bytes);
             let x_shape = builder.create_vector(&[acc.cols as i64]);
             let x_axes = builder.create_vector(&[s_x]);
@@ -222,9 +239,8 @@ impl HistogramProcessor {
                 },
             );
 
-            // y axis var
-            let y_vals: Vec<i64> = (0..acc.rows as i64).collect();
-            let y_bytes: &[u8] = bytemuck::cast_slice(&y_vals);
+            // y axis var (use cached values)
+            let y_bytes: &[u8] = bytemuck::cast_slice(&acc.y_vals_i64);
             let y_data = builder.create_vector(y_bytes);
             let y_shape = builder.create_vector(&[acc.rows as i64]);
             let y_axes = builder.create_vector(&[s_y]);
@@ -243,7 +259,8 @@ impl HistogramProcessor {
                 },
             );
 
-            (shp, axs, vec![y_var, x_var]) // order to match Python: y, then x
+            // Keep order to match Python: y, then x
+            (shp, axs, vec![y_var, x_var])
         };
 
         // signal var
@@ -261,11 +278,10 @@ impl HistogramProcessor {
             },
         );
 
-        // frame_time (edges, int64)
-        let edges: Vec<i64> = acc.edges_i64();
-        let edges_bytes: &[u8] = bytemuck::cast_slice(&edges);
+        // frame_time (edges, int64) — use cached edges; avoid rebuilding on every flush.
+        let edges_bytes: &[u8] = bytemuck::cast_slice(&acc.edges_i64_cached);
         let edges_data = builder.create_vector(edges_bytes);
-        let edges_shape = builder.create_vector(&[edges.len() as i64]);
+        let edges_shape = builder.create_vector(&[acc.edges_i64_cached.len() as i64]);
         let edges_axes = builder.create_vector(&[s_frame_time]);
         let frame_time_var = fb_da00::da00_Variable::create(
             &mut builder,
@@ -357,12 +373,18 @@ impl Processor for HistogramProcessor {
     /// # Returns
     /// Returns an optional `Output` containing the generated message bytes.
     async fn handle_data(&self, data: &[u8]) -> Result<Option<Output>> {
+        // Decode the Event44 message from flatbuffers.
         let msg = flatbuffers::root::<fb_ev44::Event44Message>(data).context("decode ev44")?;
 
         tracing::debug!("ev44 message received");
 
-        // `source_name` is required in the schema -> generated accessor returns `&str`.
+        // Snapshot the config once at the beginning of handling this message.
+        // Reading it once avoids holding a write lock and makes our behavior consistent
+        // for the duration of this call (even if another task updates the config).
         let cfg = self.cfg.read().clone();
+
+        // `source_name` is required in the schema -> generated accessor returns `&str`.
+        // If the config has a non-empty source_name, we drop messages that don't match.
         if !cfg.source_name.is_empty() {
             let src = msg.source_name();
             if src != cfg.source_name {
@@ -383,17 +405,43 @@ impl Processor for HistogramProcessor {
             .ok_or_else(|| anyhow::anyhow!("time_of_flight missing"))?;
         let pix = msg.pixel_id();
 
+        // We'll keep track of how many events were added to the histogram for this *single* frame/message.
         let mut added_this_frame: i64 = 0;
+
+        // ---- HOT PATH: bin and increment counts ----
+        //
+        // We take a write lock on the accumulator *once* and keep the inner loop as tight
+        // as possible (integer math, no per-event division/modulo for y/x).
         let mut acc = self.acc.write();
+
+        // Common precomputed binning parameters pulled once out of the struct for clarity.
+        let min = acc.tof_min_i64;
+        let width = acc.width_u64;
+        let nb_u64 = acc.n_bins as u64;
+
         if cfg.shape_rows == 0 && cfg.shape_cols == 0 {
+            // 0D histogram (no pixels): counts layout is [bin]
             for i in 0..tof.len() {
-                let t_ns = tof.get(i) as f64;
-                if acc.bin_index(t_ns).is_some() {
-                    acc.touch_0d(t_ns);
-                    added_this_frame += 1;
+                // Convert the flatbuffer value to i64 once.
+                let t = tof.get(i) as i64;
+
+                // Range check (inclusive lower bound, exclusive upper bound).
+                if t >= min {
+                    let dt = (t - min) as u64;
+                    if dt < width {
+                        // Integer bin: (dt * n_bins) / width gives 0..=n_bins-1
+                        let b = (dt * nb_u64 / width) as usize;
+
+                        // 0D offset is simply the bin index.
+                        let ix = acc.off_0d(b);
+                        // Safe indexing; this is the hottest operation, but remains quite cheap.
+                        acc.counts[ix] += 1;
+                        added_this_frame += 1;
+                    }
                 }
             }
         } else {
+            // 2D histogram (has pixels): layout is [bin][pixel] for compatibility with previous code.
             let pix = pix.ok_or_else(|| anyhow::anyhow!("pixel_id required for 2D shape"))?;
             if pix.len() != tof.len() {
                 bail!(
@@ -402,38 +450,65 @@ impl Processor for HistogramProcessor {
                     tof.len()
                 );
             }
-            let max_id = (acc.rows * acc.cols) as i32;
+
+            // The valid linear pixel range is [0, pixels)
+            let max_p = acc.pixels as i32; // used for range check against pid0
+
             for i in 0..tof.len() {
-                let t_ns = tof.get(i) as f64;
-                let pid = pix.get(i) - 1; // <-- 1-based -> 0-based
-                if pid >= 0 && pid < max_id {
-                    let p = pid as usize;
-                    let y = p / acc.cols;
-                    let x = p % acc.cols;
-                    if acc.bin_index(t_ns).is_some() {
-                        acc.touch_2d(y, x, t_ns);
-                        added_this_frame += 1;
+                // Convert once per event
+                let pid0 = pix.get(i) - 1; // <-- incoming pixels are 1-based -> convert to 0-based
+                if pid0 >= 0 && pid0 < max_p {
+                    let p_linear = pid0 as usize; // 0..pixels-1
+                    let t = tof.get(i) as i64;
+
+                    // ToF range check and binning
+                    if t >= min {
+                        let dt = (t - min) as u64;
+                        if dt < width {
+                            let b = (dt * nb_u64 / width) as usize;
+
+                            // Compute offset using linear pixel index (no y/x division/modulo).
+                            let ix = acc.off_bin_pixel(b, p_linear);
+                            acc.counts[ix] += 1;
+                            added_this_frame += 1;
+                        }
                     }
                 }
             }
         }
 
+        // Record summary information for this frame/message for diagnostics/metadata.
         self.frame_totals.write().push(added_this_frame);
         self.reference_times_ns.write().push(pulse_ts_ns as u64);
 
-        let n = self.inflight_count.fetch_add(1, Ordering::SeqCst) + 1;
-        if n >= cfg.flush_every_messages {
-            let rts = self.reference_times_ns.read().clone();
-            let fts = self.frame_totals.read().clone();
+        // Count how many messages we've accumulated toward a flush.
+        // Relaxed is sufficient because locks protect the actual data, and we only need a counter here.
+        let prev = self.inflight_count.fetch_add(1, Ordering::Relaxed);
+        let n = prev + 1;
 
-            // build while we still hold the counts write lock (no inner locks)
+        // If this is the *first* message in a batch, reserve space to avoid vector growth during the batch.
+        if n == 1 {
+            self.frame_totals
+                .write()
+                .reserve(cfg.flush_every_messages.saturating_sub(1));
+            self.reference_times_ns
+                .write()
+                .reserve(cfg.flush_every_messages.saturating_sub(1));
+        }
+
+        // Time to flush? Build the DA00 while we still hold the counts write lock,
+        // and atomically take the side vectors to avoid clones.
+        if n >= cfg.flush_every_messages {
+            // Move (take) the vectors out so we don't clone. This also clears them for the next batch.
+            let rts = mem::take(&mut *self.reference_times_ns.write());
+            let fts = mem::take(&mut *self.frame_totals.write());
+
+            // Build the output message. We still hold `acc`'s write lock so counts are stable.
             let out = self.build_da00(&cfg, &acc, &rts, &fts)?;
 
-            // clear all state for the next batch
+            // Clear all state for the next batch.
             acc.clear();
-            self.inflight_count.store(0, Ordering::SeqCst);
-            self.frame_totals.write().clear();
-            self.reference_times_ns.write().clear();
+            self.inflight_count.store(0, Ordering::Relaxed);
 
             tracing::debug!("flushing {} messages", n);
             return Ok(Some(Output {
@@ -460,8 +535,15 @@ impl Processor for HistogramProcessor {
                 Ok(Some(Bytes::from(j)))
             }
             super::ProcessorCommand::ResetAccumulators => {
-                self.acc.write().clear();
-                self.inflight_count.store(0, Ordering::SeqCst);
+                // Clearing just the counts isn't enough; also reset the batch meta so partial old
+                // frame totals/reference times cannot leak into the next flush.
+                {
+                    let mut acc = self.acc.write();
+                    acc.clear();
+                }
+                self.frame_totals.write().clear();
+                self.reference_times_ns.write().clear();
+                self.inflight_count.store(0, Ordering::Relaxed);
                 Ok(None)
             }
             super::ProcessorCommand::SetConfig(val) => {
