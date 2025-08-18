@@ -117,13 +117,5 @@ Run all tests:
 cargo test
 ```
 
-## Future Work
-- Add support for additional flatbuffer schemas.
-- Implement new processing types (e.g., ML-based filtering).
-- Enhance configuration options.
-
 ## Contributing
 Contributions are welcome! Please submit a pull request or open an issue to discuss your ideas.
-
-## License
-This project is licensed under the MIT License. See the `LICENSE` file for details.
